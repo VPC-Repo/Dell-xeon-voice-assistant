@@ -1045,27 +1045,31 @@ class Session:
 
     async def barge_in(self) -> None:
         self.metrics.barge_ins += 1
-        await self._cancel_generation()
+        # The detector opens the interrupting utterance before it confirms
+        # the barge-in, so the user is still speaking: keep that
+        # utterance's recognizer stream and answer it when it ends.
+        await self._cancel_generation(keep_live_utterance=True)
         self.set_state("listening")
 
     async def stop_response(self) -> None:
         await self._cancel_generation()
         self.set_state("listening")
 
-    async def _cancel_generation(self) -> None:
+    async def _cancel_generation(self, keep_live_utterance: bool = False) -> None:
         """Atomic cancellation: epoch first, then flush every stage."""
         self.epochs.advance()
-        self._cancel_pending_recognition()
+        self._cancel_pending_recognition(keep_live_utterance)
         dropped = self.out_track.flush()
         if self._turn_task and not self._turn_task.done():
             self._turn_task.cancel()
         self.send_event("playback_stopped", dropped_frames=dropped)
 
-    def _cancel_pending_recognition(self) -> None:
+    def _cancel_pending_recognition(self, keep_live_utterance: bool = False) -> None:
         self._spec_state = "idle"
         self._ack_epoch = None
         self._ack_scheduled = False
-        self._drop_asr_stream()
+        if not (keep_live_utterance and self.detector.utterance_active):
+            self._drop_asr_stream()
         for task in (self._spec_task, self._ack_task):
             if task and task is not asyncio.current_task() and not task.done():
                 task.cancel()

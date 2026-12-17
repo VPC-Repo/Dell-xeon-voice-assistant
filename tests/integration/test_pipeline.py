@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 
+import pytest
 from gateway.config import Settings
 from gateway.session import GenerationSlots, Session
 
@@ -110,6 +111,61 @@ async def test_barge_in_cancels_and_marks_interrupted():
     # Outbound audio was flushed.
     assert session.out_track.queue_depth == 0
     assert events_of(session, "playback_stopped")
+    await session.close()
+
+
+@pytest.mark.parametrize("speculative", [True, False], ids=["speculative", "plain"])
+async def test_barge_in_answers_the_interrupting_question(caplog, speculative):
+    # The detector opens the new utterance (utterance_start) and confirms
+    # the interruption about 250 ms later (barge_in) while the user is
+    # still talking. Cancelling the old answer must not throw away the
+    # recognizer stream of the question that interrupted it.
+    from gateway.orchestration.vad import VADEvent
+
+    caplog.set_level(logging.WARNING, logger="gateway.session")
+    llm = FakeLLM(ANSWER_DELTAS * 10, delay_s=0.05)
+    session = make_session(llm, text="what about coconut milk")
+    session.handle_text_input("how do I make a green curry")
+    await asyncio.sleep(0.15)  # the first answer is playing
+
+    first_turn = session._turn_task
+    await speak(session)
+    # process() marks the utterance active before it reports any event.
+    session.detector._active = True
+    await session._on_vad_event(VADEvent(kind="barge_in"))
+    await asyncio.gather(first_turn, return_exceptions=True)
+    assert "[interrupted]" in session.history[-1].content
+    stream = session.streaming_stt.streams[-1]
+    assert not stream.closed
+    if speculative:
+        await session._on_vad_event(VADEvent(kind="utterance_maybe_end", pcm=b""))
+        await asyncio.wait_for(session._spec_task, timeout=5)
+    session.detector._active = False
+    await session._on_vad_event(VADEvent(kind="utterance", pcm=b""))
+    await asyncio.wait_for(session._turn_task, timeout=10)
+
+    assert stream.finalized
+    assert events_of(session, "final_transcript")[-1]["text"] == "what about coconut milk"
+    user_turns = [m.content for m in session.history if m.role == "user"]
+    assert user_turns[-1] == "what about coconut milk"
+    assert session.history[-1].role == "assistant"
+    assert "[interrupted]" not in session.history[-1].content
+    assert "no recognizer stream" not in caplog.text
+    await session.close()
+
+
+async def test_barge_in_without_live_utterance_drops_the_stream():
+    # A barge-in outside an utterance (or a stale stream left behind) is
+    # still discarded, as before.
+    llm = FakeLLM(ANSWER_DELTAS * 10, delay_s=0.05)
+    session = make_session(llm)
+    session.handle_text_input("tell me a long story")
+    await asyncio.sleep(0.15)
+    await speak(session)
+    assert not session.detector.utterance_active
+    await session.barge_in()
+    assert session._asr_stream is None
+    assert session.streaming_stt.streams[-1].closed
     await session.close()
 
 
